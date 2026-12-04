@@ -1,15 +1,33 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Volume2, VolumeX } from "lucide-react";
 import { useSpeech } from "@/lib/speech/use-speech";
 
-export function PlayButton({ text, className = "", size = "md" }: { text: string; className?: string; size?: "sm" | "md" }) {
+export function PlayButton({
+  text,
+  className = "",
+  size = "md",
+  autoPlay = false,
+}: {
+  text: string;
+  className?: string;
+  size?: "sm" | "md" | "lg";
+  /** Say it once as soon as a voice is ready (listening exercises). */
+  autoPlay?: boolean;
+}) {
   const { status, speak } = useSpeech();
   const [playing, setPlaying] = useState(false);
   const [notice, setNotice] = useState(false);
-  const box = size === "sm" ? "size-9" : "size-11";
-  const icon = size === "sm" ? "size-[18px]" : "size-5";
+  const autoPlayed = useRef(false);
+  const box = size === "sm" ? "size-9" : size === "lg" ? "size-20 border border-line" : "size-11";
+  const icon = size === "sm" ? "size-[18px]" : size === "lg" ? "size-9" : "size-5";
+
+  useEffect(() => {
+    if (!autoPlay || autoPlayed.current || status !== "ready") return;
+    autoPlayed.current = true;
+    speak(text).catch(() => {});
+  }, [autoPlay, status, speak, text]);
 
   async function play(e: React.MouseEvent) {
     e.preventDefault();

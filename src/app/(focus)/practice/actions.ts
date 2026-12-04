@@ -14,6 +14,9 @@ const GradeInput = z.object({
   expectedReps: z.number().int().min(0),
   durationMs: z.number().int().min(0).max(3_600_000).nullable(),
   exercise: z.string().max(40).default("flashcard"),
+  // For exercises answered by picking or typing: what was given, and whether it counted.
+  answer: z.string().max(200).nullable().default(null),
+  correct: z.boolean().nullable().default(null),
 });
 
 // The server recomputes the schedule from the stored card, so the client
@@ -21,7 +24,7 @@ const GradeInput = z.object({
 export async function gradeCard(input: unknown): Promise<{ ok: true } | { ok: false; error: string }> {
   const parsed = GradeInput.safeParse(input);
   if (!parsed.success) return { ok: false, error: "Invalid answer." };
-  const { cardId, rating, expectedReps, durationMs, exercise } = parsed.data;
+  const { cardId, rating, expectedReps, durationMs, exercise, answer, correct } = parsed.data;
   const { supabase } = await requireUser();
 
   const { data: row } = await supabase.from("cards").select("*").eq("id", cardId).maybeSingle();
@@ -49,6 +52,8 @@ export async function gradeCard(input: unknown): Promise<{ ok: true } | { ok: fa
       reviewed_at: now.toISOString(),
       exercise,
       duration_ms: durationMs,
+      answer,
+      correct,
     },
   });
 

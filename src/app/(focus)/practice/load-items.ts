@@ -1,7 +1,7 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import type { CardRow, Database } from "@/lib/database.types";
-import { arrangeLesson } from "@/lib/lesson";
+import { arrangeLesson, shuffle } from "@/lib/lesson";
 import type { SessionItem } from "./session";
 
 export const LESSON_SIZE = 15;
@@ -22,7 +22,8 @@ export async function loadLessonItems(supabase: SupabaseClient<Database>, setId?
 export async function toSessionItems(supabase: SupabaseClient<Database>, cards: CardRow[]): Promise<SessionItem[]> {
   if (!cards.length) return [];
   const entryIds = [...new Set(cards.map((c) => c.entry_id))];
-  const [{ data: entries }, { data: examples }] = await Promise.all([
+  const hasProduce = cards.some((c) => c.kind === "produce");
+  const [{ data: entries }, { data: examples }, { data: pool }] = await Promise.all([
     supabase
       .from("entries")
       .select("id, dutch, english, article, word_type, plural, past_singular, past_plural, past_participle, auxiliary, notes")
@@ -32,6 +33,10 @@ export async function toSessionItems(supabase: SupabaseClient<Database>, cards: 
       .select("entry_id, dutch, english, source, position")
       .in("entry_id", entryIds)
       .order("position"),
+    // Other words to use as wrong options in "pick the Dutch".
+    hasProduce
+      ? supabase.from("entries").select("id, dutch, english, article, word_type").limit(500)
+      : Promise.resolve({ data: [] as ChoiceWord[] }),
   ]);
 
   const entryById = new Map((entries ?? []).map((e) => [e.id, e]));
@@ -63,7 +68,37 @@ export async function toSessionItems(supabase: SupabaseClient<Database>, cards: 
         },
         entry,
         example: exampleByEntry.get(card.entry_id) ?? null,
+        choices: card.kind === "produce" ? buildChoices(entry, pool ?? []) : null,
       },
     ];
   });
+}
+
+type ChoiceWord = { id: string; dutch: string; english: string; article: string | null; word_type: string };
+
+/** How an option is shown: the first variant, with de/het for nouns. */
+function choiceLabel(word: Pick<ChoiceWord, "dutch" | "article" | "word_type">) {
+  const first = word.dutch.split(/\s*[/;]\s*/)[0];
+  return word.word_type === "noun" && word.article ? `${word.article} ${first}` : first;
+}
+
+// The right answer plus three other words, preferring the same word type so
+// the odd one out isn't obvious. Null when there aren't enough words yet.
+function buildChoices(word: ChoiceWord, pool: ChoiceWord[]): { options: string[]; answer: string } | null {
+  const answer = choiceLabel(word);
+  const english = word.english.trim().toLowerCase();
+  const seen = new Set([answer.toLowerCase()]);
+  const candidates = shuffle(pool.filter((w) => w.id !== word.id && w.english.trim().toLowerCase() !== english));
+  const ordered = [...candidates.filter((w) => w.word_type === word.word_type), ...candidates.filter((w) => w.word_type !== word.word_type)];
+
+  const wrong: string[] = [];
+  for (const w of ordered) {
+    const label = choiceLabel(w);
+    if (seen.has(label.toLowerCase())) continue;
+    seen.add(label.toLowerCase());
+    wrong.push(label);
+    if (wrong.length === 3) break;
+  }
+  if (wrong.length < 3) return null;
+  return { options: shuffle([answer, ...wrong]), answer };
 }

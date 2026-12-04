@@ -9,6 +9,8 @@ import { fromFsrsCard, Rating, scheduler, toFsrsCard, type CardFields, type Grad
 import { isNewWord, requeuePosition } from "@/lib/lesson";
 import { articleRule, PLURAL_RULE } from "@/lib/articles";
 import { checkTypedAnswer, type CheckResult } from "@/lib/answer-check";
+import { ANSWERED, gradeAnswer, pickExercise, type Exercise } from "@/lib/exercises";
+import { useSpeech } from "@/lib/speech/use-speech";
 import type { Article, Auxiliary, CardKind, WordType } from "@/lib/database.types";
 import { gradeCard, loadLesson, loadNewCards } from "./actions";
 
@@ -28,21 +30,37 @@ export type SessionItem = {
     notes: string | null;
   };
   example: { dutch: string; english: string | null; ai: boolean } | null;
+  /** English → Dutch cards: four options for "pick the Dutch", if there are enough words. */
+  choices: { options: string[]; answer: string } | null;
 };
 
-type GradeInput = { cardId: string; rating: Grade; expectedReps: number; durationMs: number | null };
+type GradeInput = {
+  cardId: string;
+  rating: Grade;
+  expectedReps: number;
+  durationMs: number | null;
+  exercise: Exercise;
+  answer: string | null;
+  correct: boolean | null;
+};
+
+/** An answered exercise, once you've picked or typed. */
+type Result = { correct: boolean; note: string | null; answer: string | null };
 
 const SWIPE_THRESHOLD = 80;
 
-// Each card is a quick self-check, as in Duolingo and Babbel reviews:
+// Each card gets an exercise that fits how well you know the word (see
+// lib/exercises.ts).
+//
+// Flip cards (flashcard, word in a sentence, listen) are a self-check:
 //   Got it          -> "Good": the card moves on to a longer interval
 //   Still learning  -> "Again": it comes back a few cards later in this lesson,
 //                      and sooner on later days
 // Swipe right for Got it, left for Still learning.
 //
-// "de of het?" cards are answered by tapping de or het instead, and English →
-// Dutch cards by typing the Dutch. Right counts as Got it, wrong as Still
-// learning, and the correct answer (and any rule behind it) is shown.
+// The others are answered by picking (de/het, one of four) or typing, and the
+// app grades them: wrong -> Again, right with a slip or slowly -> Hard, right
+// -> Good. The correct answer (and any rule behind it) is shown either way.
 export function Session({
   items,
   streak,
@@ -59,10 +77,12 @@ export function Session({
   const [lessonSize, setLessonSize] = useState(items.length);
   const [lessonNumber, setLessonNumber] = useState(1);
   const [revealed, setRevealed] = useState(false);
-  const [choice, setChoice] = useState<Article | null>(null); // for de/het cards
-  const [typed, setTyped] = useState(""); // for English → Dutch cards
+  const [choice, setChoice] = useState<Article | null>(null); // de/het
+  const [picked, setPicked] = useState<string | null>(null); // pick the Dutch
+  const [typed, setTyped] = useState(""); // type / dictation
   const [checked, setChecked] = useState<CheckResult | null>(null);
   const [override, setOverride] = useState(false); // "Count it as right"
+  const thinkMs = useRef(0); // time from showing the card to answering it
   const [phase, setPhase] = useState<"cards" | "saving" | "summary">("cards");
   const [tally, setTally] = useState({ gotIt: 0, missedWords: new Set<string>(), newWords: new Set<string>() });
   const [saveFailed, setSaveFailed] = useState(0);
@@ -75,12 +95,28 @@ export function Session({
   const failed = useRef<GradeInput[]>([]);
   const seenCardIds = useRef(new Set(items.map((i) => i.card.id)));
   const current = queue[0];
-  const isArticleCard = current?.card.kind === "article";
-  const isTypingCard = current?.card.kind === "produce";
-  const articleCorrect = choice !== null && choice === current?.entry.article;
-  // Cards you answer (rather than flip and self-grade), and what the answer was.
-  const needsAnswer = (isArticleCard && !choice) || (isTypingCard && !checked);
-  const verdict = isArticleCard ? articleCorrect : Boolean(checked?.correct || override);
+  const { status: speechStatus } = useSpeech();
+  // "loading" counts as able to speak: nearly every device has a Dutch voice,
+  // and this way the exercise doesn't change once the voices have loaded.
+  const exercise: Exercise = current
+    ? pickExercise(current.card, {
+        hasExample: Boolean(current.example),
+        hasChoices: Boolean(current.choices),
+        canSpeak: speechStatus !== "unavailable",
+      })
+    : "flashcard";
+  const isAnswered = ANSWERED.has(exercise);
+  const isArticleCard = exercise === "article";
+  const isChoiceCard = exercise === "choose";
+  const isTypingCard = exercise === "type" || exercise === "dictation";
+
+  let result: Result | null = null;
+  if (isArticleCard && choice) result = { correct: choice === current.entry.article, note: null, answer: choice };
+  else if (isChoiceCard && picked) result = { correct: picked === current.choices?.answer, note: null, answer: picked };
+  else if (isTypingCard && checked)
+    result = { correct: checked.correct || override, note: override ? null : checked.note, answer: typed.trim() || null };
+  // Cards you answer (rather than flip and self-grade) wait for the answer first.
+  const needsAnswer = isAnswered && !result;
   const remainingCards = new Set(queue.map((i) => i.card.id)).size;
   const done = lessonSize - remainingCards;
 
@@ -124,18 +160,30 @@ export function Session({
   const [dragging, setDragging] = useState(false);
   const [settling, setSettling] = useState(false);
 
+  // Self-graded cards pass a rating; answered ones pass their result and are
+  // graded here.
   const answer = useCallback(
-    (gotIt: boolean) => {
+    (outcome: Grade | Result) => {
       if (!current || settling) return;
       const now = new Date();
-      const rating: Grade = gotIt ? Rating.Good : Rating.Again;
+      const graded = typeof outcome !== "number";
+      const elapsed = graded ? thinkMs.current : now.getTime() - shownAt.current;
+      const rating: Grade = graded
+        ? override && outcome.correct
+          ? Rating.Good // "I was right — count it"
+          : gradeAnswer({ ...outcome, thinkMs: elapsed, exercise })
+        : outcome;
+      const gotIt = rating !== Rating.Again;
       const next = scheduler.next(toFsrsCard(current.card), now, rating).card;
 
       save({
         cardId: current.card.id,
         rating,
         expectedReps: current.card.reps,
-        durationMs: Math.min(3_600_000, Math.round(now.getTime() - shownAt.current)),
+        durationMs: Math.min(3_600_000, Math.round(elapsed)),
+        exercise,
+        answer: graded ? (outcome.answer?.slice(0, 200) ?? null) : null,
+        correct: graded ? outcome.correct : null,
       });
 
       setTally((t) => ({
@@ -145,8 +193,12 @@ export function Session({
       }));
 
       const rest = queue.slice(1);
-      if (!gotIt) {
-        // Same card, with its updated schedule, a few cards further on.
+      // Same card, with its updated schedule, a few cards further on:
+      // - missed, to try again
+      // - picked right from four, to type it this time (its new state makes
+      //   pickExercise choose typing), as a first step from recognising the
+      //   word to producing it
+      if (!gotIt || exercise === "choose") {
         const retry = { ...current, card: { ...current.card, ...fromFsrsCard(next) } };
         rest.splice(requeuePosition(rest.length), 0, retry);
       }
@@ -156,32 +208,45 @@ export function Session({
       setDragX((gotIt ? 1 : -1) * window.innerWidth);
       setTimeout(() => {
         setQueue(rest);
-        setRevealed(false);
-        setChoice(null);
-    setTyped("");
-    setChecked(null);
-    setOverride(false);
-        setTyped("");
-        setChecked(null);
-        setOverride(false);
+        resetCard();
         setDragX(0);
         setSettling(false);
         if (rest.length === 0) finish();
       }, 180);
     },
-    [current, queue, save, settling, finish],
+    [current, queue, save, settling, finish, exercise, override],
   );
+
+  function resetCard() {
+    setRevealed(false);
+    setChoice(null);
+    setPicked(null);
+    setTyped("");
+    setChecked(null);
+    setOverride(false);
+  }
+
+  function markAnswered() {
+    thinkMs.current = Date.now() - shownAt.current;
+    setRevealed(true);
+  }
 
   function checkTyped(giveUp = false) {
     if (!current || checked || settling) return;
     setChecked(giveUp ? { ...checkTypedAnswer("", current.entry), note: null } : checkTypedAnswer(typed, current.entry));
-    setRevealed(true);
+    markAnswered();
   }
 
   function chooseArticle(article: Article) {
     if (choice || settling) return;
     setChoice(article);
-    setRevealed(true);
+    markAnswered();
+  }
+
+  function chooseOption(option: string) {
+    if (picked || settling) return;
+    setPicked(option);
+    markAnswered();
   }
 
   // --- Swipe ------------------------------------------------------------------
@@ -218,9 +283,9 @@ export function Session({
       suppressTap.current = true; // the click after a swipe shouldn't flip the card
       setTimeout(() => (suppressTap.current = false), 50);
       // An answered card is already marked; either direction moves on.
-      if ((isArticleCard || isTypingCard) && Math.abs(dragX) >= SWIPE_THRESHOLD) answer(verdict);
-      else if (dragX >= SWIPE_THRESHOLD) answer(true);
-      else if (dragX <= -SWIPE_THRESHOLD) answer(false);
+      if (result && Math.abs(dragX) >= SWIPE_THRESHOLD) answer(result);
+      else if (!isAnswered && dragX >= SWIPE_THRESHOLD) answer(Rating.Good);
+      else if (!isAnswered && dragX <= -SWIPE_THRESHOLD) answer(Rating.Again);
       else setDragX(0);
     },
     onPointerCancel() {
@@ -231,9 +296,9 @@ export function Session({
   };
 
   const tapFlip = useCallback(() => {
-    if (suppressTap.current || needsAnswer || isTypingCard) return;
+    if (suppressTap.current || isAnswered) return;
     flip();
-  }, [flip, needsAnswer, isTypingCard]);
+  }, [flip, isAnswered]);
 
   // Space flips; → got it, ← still learning (for a laptop keyboard).
   useEffect(() => {
@@ -242,21 +307,24 @@ export function Session({
       const target = event.target;
       if (target instanceof HTMLElement && target.closest("input, textarea, select, [contenteditable=true]")) return;
       if (isTypingCard) return; // the answer box handles its own keys
-      if (isArticleCard) {
-        // d / h to answer, then Enter or → to continue.
-        if (!choice && (event.key === "d" || event.key === "h")) chooseArticle(event.key === "d" ? "de" : "het");
-        else if (choice && (event.key === "Enter" || event.key === "ArrowRight" || event.key === " ")) {
+      if (isAnswered) {
+        // d / h for de/het, 1–4 for the options; then Enter or → to continue.
+        if (isArticleCard && !choice && (event.key === "d" || event.key === "h")) chooseArticle(event.key === "d" ? "de" : "het");
+        else if (isChoiceCard && !picked && /^[1-4]$/.test(event.key)) {
+          const option = current.choices?.options[Number(event.key) - 1];
+          if (option) chooseOption(option);
+        } else if (result && (event.key === "Enter" || event.key === "ArrowRight" || event.key === " ")) {
           event.preventDefault();
-          answer(articleCorrect);
+          answer(result);
         }
         return;
       }
       if (event.key === "ArrowRight") {
         event.preventDefault();
-        answer(true);
+        answer(Rating.Good);
       } else if (event.key === "ArrowLeft") {
         event.preventDefault();
-        answer(false);
+        answer(Rating.Again);
       } else if ((event.key === " " || event.key === "Enter") && !(target instanceof HTMLElement && target.closest("button, a"))) {
         event.preventDefault();
         flip();
@@ -264,8 +332,8 @@ export function Session({
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- chooseArticle only reads state listed here
-  }, [phase, current, answer, flip, isArticleCard, isTypingCard, choice, articleCorrect]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- chooseArticle/chooseOption only read state listed here
+  }, [phase, current, answer, flip, isAnswered, isArticleCard, isChoiceCard, isTypingCard, choice, picked, result]);
 
   // --- Next lesson ------------------------------------------------------------
 
@@ -275,8 +343,7 @@ export function Session({
     setLessonSize(next.length);
     setLessonNumber((n) => n + 1);
     setTally({ gotIt: 0, missedWords: new Set(), newWords: new Set() });
-    setRevealed(false);
-    setChoice(null);
+    resetCard();
     setNextMessage(null);
     startedAt.current = 0;
     setPhase("cards");
@@ -369,14 +436,17 @@ export function Session({
       <CardFace
         key={`${current.card.id}-${current.card.reps}`}
         item={current}
+        exercise={exercise}
         revealed={revealed}
         choice={choice}
+        picked={picked}
+        result={result}
         typing={{
           value: typed,
           onChange: setTyped,
           checked,
           onCheck: () => checkTyped(),
-          onNext: () => answer(verdict),
+          onNext: () => result && answer(result),
         }}
         onFlip={tapFlip}
         dragX={dragX}
@@ -394,20 +464,29 @@ export function Session({
               het
             </button>
           </div>
-        ) : isArticleCard ? (
-          <button type="button" className="btn-primary min-h-14" onClick={() => answer(articleCorrect)} disabled={settling}>
-            Next
-          </button>
+        ) : isChoiceCard && !picked && current.choices ? (
+          <div className="grid grid-cols-1 gap-2" role="group" aria-label="Pick the Dutch">
+            {current.choices.options.map((option) => (
+              <button
+                key={option}
+                type="button"
+                onClick={() => chooseOption(option)}
+                className="btn-secondary min-h-13 justify-start px-4 font-dutch text-lg text-ink"
+              >
+                {option}
+              </button>
+            ))}
+          </div>
         ) : isTypingCard && !checked ? (
           <button type="button" className="btn-ghost w-full" onClick={() => checkTyped(true)}>
             I don&rsquo;t know — show me
           </button>
-        ) : isTypingCard ? (
+        ) : result ? (
           <div className="flex flex-col gap-2">
-            <button type="button" className="btn-primary min-h-14" onClick={() => answer(verdict)} disabled={settling}>
+            <button type="button" className="btn-primary min-h-14" onClick={() => answer(result)} disabled={settling}>
               Next
             </button>
-            {!checked?.correct && !override && typed.trim() && (
+            {isTypingCard && !checked?.correct && !override && typed.trim() && (
               <button type="button" className="btn-ghost" onClick={() => setOverride(true)}>
                 I was right — count it
               </button>
@@ -415,10 +494,10 @@ export function Session({
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-3">
-            <button type="button" className="btn-secondary min-h-14 text-ink" onClick={() => answer(false)} disabled={settling}>
+            <button type="button" className="btn-secondary min-h-14 text-ink" onClick={() => answer(Rating.Again)} disabled={settling}>
               <RotateCcw className="size-4" aria-hidden /> Still learning
             </button>
-            <button type="button" className="btn-secondary min-h-14 border-accent text-accent" onClick={() => answer(true)} disabled={settling}>
+            <button type="button" className="btn-secondary min-h-14 border-accent text-accent" onClick={() => answer(Rating.Good)} disabled={settling}>
               <Check className="size-5" aria-hidden /> Got it
             </button>
           </div>
@@ -430,8 +509,11 @@ export function Session({
 
 function CardFace({
   item,
+  exercise,
   revealed,
   choice,
+  picked,
+  result,
   typing,
   onFlip,
   dragX,
@@ -439,22 +521,38 @@ function CardFace({
   swipeHandlers,
 }: {
   item: SessionItem;
+  exercise: Exercise;
   revealed: boolean;
   choice: Article | null;
+  picked: string | null;
+  result: Result | null;
   typing: TypingProps;
   onFlip: () => void;
   dragX: number;
   dragging: boolean;
   swipeHandlers: React.HTMLAttributes<HTMLElement>;
 }) {
-  const { entry, card, example } = item;
+  const { entry, example } = item;
   const spoken = entry.article ? `${entry.article} ${entry.dutch}` : entry.dutch;
-  if (card.kind === "produce") {
+  if (exercise === "type" || exercise === "dictation") {
     return (
-      <TypingCardFace entry={entry} example={example} typing={typing} dragX={dragX} dragging={dragging} swipeHandlers={swipeHandlers} />
+      <TypingCardFace
+        entry={entry}
+        example={example}
+        typing={typing}
+        dictation={exercise === "dictation"}
+        dragX={dragX}
+        dragging={dragging}
+        swipeHandlers={swipeHandlers}
+      />
     );
   }
-  if (card.kind === "article" && entry.article) {
+  if (exercise === "choose") {
+    return (
+      <ChoiceCardFace entry={entry} example={example} picked={picked} result={result} dragX={dragX} dragging={dragging} swipeHandlers={swipeHandlers} />
+    );
+  }
+  if (exercise === "article" && entry.article) {
     return (
       <ArticleCardFace
         entry={entry}
@@ -466,8 +564,12 @@ function CardFace({
       />
     );
   }
-  const showDutch = (card.kind === "recognise") !== revealed;
+  // Dutch → English: the front is the Dutch (as a word, in a sentence, or
+  // only heard), the back the meaning.
+  const showDutch = !revealed;
   const flipLabel = showDutch ? "Show meaning" : "Show Dutch word";
+  const listening = exercise === "listen";
+  const inContext = exercise === "context" && example;
   // How far the swipe is towards an answer, 0..1, to fade in its label.
   const lean = Math.min(1, Math.abs(dragX) / SWIPE_THRESHOLD);
 
@@ -506,24 +608,47 @@ function CardFace({
         )}
         <div id="flashcard-content" aria-live="polite" className="pointer-events-none relative flex flex-1 flex-col p-6">
           <div className="flex items-center justify-between text-xs tracking-wide text-muted">
-            <span>{showDutch ? "Dutch" : "English"}</span>
-            <span>{revealed ? "Answer" : "Question"}</span>
+            <span>{showDutch ? (listening ? "Listen" : inContext ? "In a sentence" : "Dutch") : "English"}</span>
+            <span>{revealed ? "Answer" : "What does it mean?"}</span>
           </div>
           <div className="flex flex-1 flex-col justify-center py-8">
-            {showDutch ? (
-              <div className="flex items-start gap-2">
-                <h1 className="min-w-0 text-[2.5rem] leading-[1.15] break-words">
-                  <DutchTerm dutch={entry.dutch} article={entry.article} />
-                </h1>
-                <span className="pointer-events-auto shrink-0">
-                  <PlayButton text={spoken} className="mt-1" />
+            {showDutch && listening ? (
+              <div className="flex flex-col items-center gap-3">
+                <span className="pointer-events-auto">
+                  <PlayButton text={spoken} size="lg" autoPlay />
                 </span>
+                <p className="text-sm text-muted">Tap the speaker to hear it again</p>
               </div>
+            ) : showDutch ? (
+              <>
+                <div className="flex items-start gap-2">
+                  <h1 className="min-w-0 text-[2.5rem] leading-[1.15] break-words">
+                    <DutchTerm dutch={entry.dutch} article={entry.article} />
+                  </h1>
+                  <span className="pointer-events-auto shrink-0">
+                    <PlayButton text={spoken} className="mt-1" />
+                  </span>
+                </div>
+                {inContext && (
+                  <div className="mt-5 flex items-start gap-1">
+                    <p className="min-w-0 font-dutch text-xl leading-snug break-words">
+                      <Highlighted sentence={example.dutch} word={entry.dutch} />
+                    </p>
+                    <span className="pointer-events-auto shrink-0">
+                      <PlayButton text={example.dutch} size="sm" />
+                    </span>
+                  </div>
+                )}
+              </>
             ) : (
-              <h1 className="text-3xl leading-snug break-words">{entry.english}</h1>
-            )}
-            {!revealed && !showDutch && (
-              <p className="mt-2 text-sm text-muted">{entry.word_type === "noun" ? "noun — with de or het" : entry.word_type}</p>
+              <>
+                {(listening || inContext) && (
+                  <p className="mb-2 font-dutch text-xl text-muted">
+                    <DutchTerm dutch={entry.dutch} article={entry.article} />
+                  </p>
+                )}
+                <h1 className="text-3xl leading-snug break-words">{entry.english}</h1>
+              </>
             )}
             {revealed && (
               <div className="mt-6 border-t border-line pt-5">
@@ -565,12 +690,14 @@ type TypingProps = {
 };
 
 // English → Dutch: type the word (with de/het for nouns), then see the answer.
+// Dictation: hear the Dutch and write it down (spelling), then see the meaning.
 // The box sits on the card rather than at the bottom so the phone keyboard
 // doesn't cover it.
 function TypingCardFace({
   entry,
   example,
   typing,
+  dictation,
   dragX,
   dragging,
   swipeHandlers,
@@ -578,6 +705,7 @@ function TypingCardFace({
   entry: SessionItem["entry"];
   example: SessionItem["example"];
   typing: TypingProps;
+  dictation: boolean;
   dragX: number;
   dragging: boolean;
   swipeHandlers: React.HTMLAttributes<HTMLElement>;
@@ -599,12 +727,22 @@ function TypingCardFace({
           opacity: dragX ? Math.max(0.3, 1 - Math.abs(dragX) / 500) : undefined,
         }}
       >
-        <p className="text-xs tracking-wide text-muted">English → Dutch</p>
+        <p className="text-xs tracking-wide text-muted">{dictation ? "Listen and write" : "English → Dutch"}</p>
         <div className="flex flex-1 flex-col justify-center gap-5 py-6">
-          <div>
-            <h1 className="text-3xl leading-snug break-words">{entry.english}</h1>
-            <p className="mt-1 text-sm text-muted">{isNoun ? "noun — type it with de or het" : entry.word_type}</p>
-          </div>
+          {dictation ? (
+            <div className="flex items-center gap-4">
+              <PlayButton text={spoken} size="lg" autoPlay />
+              <div>
+                <h1 className="text-xl leading-snug">Write what you hear</h1>
+                <p className="mt-1 text-sm text-muted">{checked ? entry.english : isNoun ? "a noun — with de or het" : "Tap to hear it again"}</p>
+              </div>
+            </div>
+          ) : (
+            <div>
+              <h1 className="text-3xl leading-snug break-words">{entry.english}</h1>
+              <p className="mt-1 text-sm text-muted">{isNoun ? "noun — type it with de or het" : entry.word_type}</p>
+            </div>
+          )}
 
           <form
             className="flex gap-2"
@@ -669,6 +807,97 @@ function TypingCardFace({
         </div>
       </div>
     </section>
+  );
+}
+
+// English → Dutch, first time or after a slip: pick the Dutch from four
+// options (the buttons below the card), then see the word in full.
+function ChoiceCardFace({
+  entry,
+  example,
+  picked,
+  result,
+  dragX,
+  dragging,
+  swipeHandlers,
+}: {
+  entry: SessionItem["entry"];
+  example: SessionItem["example"];
+  picked: string | null;
+  result: Result | null;
+  dragX: number;
+  dragging: boolean;
+  swipeHandlers: React.HTMLAttributes<HTMLElement>;
+}) {
+  const spoken = entry.article ? `${entry.article} ${entry.dutch}` : entry.dutch;
+  return (
+    <section aria-label="Pick the Dutch" className="flex flex-1 overflow-x-clip px-5 py-4">
+      <div
+        {...swipeHandlers}
+        className={`relative flex min-h-64 min-w-0 flex-1 animate-[card-in_200ms_ease-out] flex-col rounded-3xl border bg-card p-6 ${
+          !result ? "border-line" : result.correct ? "border-accent" : "border-warn"
+        }`}
+        style={{
+          touchAction: "pan-y",
+          transform: dragX ? `translateX(${dragX}px) rotate(${Math.max(-4, Math.min(4, dragX / 40))}deg)` : undefined,
+          transition: dragging ? "none" : "transform 180ms ease-out, opacity 180ms ease-out",
+          opacity: dragX ? Math.max(0.3, 1 - Math.abs(dragX) / 500) : undefined,
+        }}
+      >
+        <p className="text-xs tracking-wide text-muted">English → Dutch · pick one</p>
+        <div className="flex flex-1 flex-col justify-center gap-5 py-6" aria-live="polite">
+          <div>
+            <h1 className="text-3xl leading-snug break-words">{entry.english}</h1>
+            <p className="mt-1 text-sm text-muted">{entry.word_type}</p>
+          </div>
+          {result && (
+            <div>
+              <p className={`flex items-center gap-1.5 ${result.correct ? "text-accent" : "text-warn"}`}>
+                {result.correct ? <Check className="size-4" aria-hidden /> : <RotateCcw className="size-4" aria-hidden />}
+                {result.correct ? "Right" : <span>Not {picked}</span>}
+              </p>
+              <div className="mt-3 flex items-start gap-2">
+                <p className="min-w-0 text-[2rem] leading-tight break-words">
+                  <DutchTerm dutch={entry.dutch} article={entry.article} />
+                </p>
+                <PlayButton text={spoken} className="mt-0.5" autoPlay />
+              </div>
+              <Grammar entry={entry} />
+              {entry.notes && <p className="mt-2 text-sm text-muted">{entry.notes}</p>}
+              {example && (
+                <div className="mt-4">
+                  <div className="flex items-start gap-1">
+                    <p className="min-w-0 font-dutch text-lg leading-snug break-words text-ink/80">{example.dutch}</p>
+                    <PlayButton text={example.dutch} size="sm" />
+                  </div>
+                  {example.english && (
+                    <p className="text-sm text-muted">
+                      {example.english} {example.ai && <AiBadge />}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+        {!result && <p className="text-center text-xs text-muted">Pick the Dutch below</p>}
+      </div>
+    </section>
+  );
+}
+
+// The sentence with the word in bold, when it appears as written (an
+// inflected form, e.g. "liep" for "lopen", is left as it is).
+function Highlighted({ sentence, word }: { sentence: string; word: string }) {
+  const term = word.split(/\s*[/;]\s*/)[0].replace(/^(de|het)\s+/i, "").trim();
+  const at = term ? sentence.toLowerCase().indexOf(term.toLowerCase()) : -1;
+  if (at < 0) return <>{sentence}</>;
+  return (
+    <>
+      {sentence.slice(0, at)}
+      <strong className="font-semibold">{sentence.slice(at, at + term.length)}</strong>
+      {sentence.slice(at + term.length)}
+    </>
   );
 }
 
