@@ -89,3 +89,16 @@ export function checkTypedAnswer(typed: string, word: { dutch: string; article: 
 function capitalMatters(text: string) {
   return /[A-Z]/.test(text.slice(1)) || (!text.includes(" ") && /^[A-Z]/.test(text));
 }
+
+/**
+ * Gap-fill: the answer is the word in the form the sentence uses ("liep").
+ * Same forgiveness as above; typing the dictionary form instead ("lopen")
+ * is wrong, but says so kindly.
+ */
+export function checkClozeAnswer(typed: string, target: string, word: { dutch: string }): CheckResult {
+  const result = checkTypedAnswer(typed, { dutch: target, article: null, word_type: "phrase" });
+  if (result.correct || !typed.trim()) return result;
+  const base = checkTypedAnswer(typed, { dutch: word.dutch.replace(/^(de|het)\s+/i, ""), article: null, word_type: "phrase" });
+  if (base.correct) return { ...result, note: `Right word — this sentence needs ${target}` };
+  return result;
+}

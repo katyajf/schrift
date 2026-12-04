@@ -1,6 +1,7 @@
 import { Suspense } from "react";
 import { requireUser } from "@/lib/auth";
-import { NewCardLimit, ThemeSetting, VoiceSetting } from "./settings-parts";
+import { countWordsWithoutSentences } from "@/lib/example-sentences";
+import { NewCardLimit, SentenceFiller, ThemeSetting, VoiceSetting } from "./settings-parts";
 import { signOut } from "./actions";
 
 export const metadata = { title: "Settings" };
@@ -13,6 +14,9 @@ export default function SettingsPage() {
       <Section title="Practice">
         <Suspense fallback={<NewCardLimit initial={null} />}>
           <LimitFromDb />
+        </Suspense>
+        <Suspense fallback={<SentenceFiller missing={null} />}>
+          <SentencesFromDb />
         </Suspense>
       </Section>
 
@@ -37,6 +41,11 @@ async function LimitFromDb() {
   const { supabase } = await requireUser();
   const { data } = await supabase.from("user_settings").select("new_cards_per_day").maybeSingle();
   return <NewCardLimit initial={data?.new_cards_per_day ?? 10} />;
+}
+
+async function SentencesFromDb() {
+  const { supabase } = await requireUser();
+  return <SentenceFiller missing={await countWordsWithoutSentences(supabase)} />;
 }
 
 async function Account() {

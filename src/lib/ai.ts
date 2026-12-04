@@ -108,6 +108,98 @@ export async function extractEntriesFromImage(
   });
 }
 
+// ---------------------------------------------------------------------------
+// Example sentences for practice: reading a word in context, and gap-fill.
+
+export type SentenceWord = {
+  id: string;
+  dutch: string;
+  english: string;
+  article: string | null;
+  word_type: string;
+};
+
+export type WrittenSentence = { dutch: string; english: string; target: string };
+
+const SentencesSchema = z.object({
+  words: z.array(
+    z.object({
+      id: z.string().describe("The id of the word, copied from the input."),
+      sentences: z
+        .array(
+          z.object({
+            dutch: z.string().describe("The Dutch sentence."),
+            english: z.string().describe("A natural English translation of the sentence."),
+            target: z
+              .string()
+              .describe("The word exactly as it is written in the Dutch sentence, in the form used there (e.g. 'liep' for lopen, 'huizen' for huis). Without de/het."),
+          }),
+        )
+        .describe("Two sentences."),
+    }),
+  ),
+});
+
+const SENTENCES_SCHEMA = toResponseSchema(SentencesSchema);
+
+const SENTENCES_PROMPT = `Write example sentences for a learner of Dutch (Netherlands Dutch, level A2 working towards B1).
+
+For each word below, write two sentences:
+- Everyday, natural Netherlands Dutch that a native speaker would actually say. 5 to 12 words. Vocabulary and grammar at A2–B1 level.
+- Use the word exactly once, with the meaning given. The context should make the meaning guessable.
+- First sentence: the word in its basic form (infinitive for verbs, singular for nouns). Second sentence: a different form where that is natural (a conjugated or past-tense verb, a plural, an inflected adjective).
+- The word must appear as one unbroken piece of text so it can be blanked out. For separable verbs (opstaan, meenemen) use a form that keeps it together: after a modal ("Ik moet vroeg opstaan"), in a subordinate clause ("…omdat ik vroeg opsta"), or the past participle ("Ik ben vroeg opgestaan").
+- For phrases, use the whole phrase.
+- "target" is the word exactly as it appears in your Dutch sentence (same spelling and form), without de/het.
+- Give a natural English translation of each sentence.
+
+Words (id | Dutch | English | type):
+`;
+
+/** Two example sentences per word, each recording the form of the word it uses. */
+export async function writeExampleSentences(
+  words: SentenceWord[],
+  { deadline = Date.now() + 50_000 }: { deadline?: number } = {},
+): Promise<Map<string, WrittenSentence[]>> {
+  const list = words
+    .map((w) => `${w.id} | ${w.article ? `${w.article} ` : ""}${w.dutch} | ${w.english} | ${w.word_type}`)
+    .join("\n");
+
+  const parsed = await withRetries(deadline, async (model, abortSignal) => {
+    const response = await gemini().models.generateContent({
+      model,
+      contents: [{ text: SENTENCES_PROMPT + list }],
+      config: {
+        responseMimeType: "application/json",
+        responseJsonSchema: SENTENCES_SCHEMA,
+        temperature: 0.7,
+        abortSignal,
+      },
+    });
+    const text = response.text;
+    if (!text) throw new AiError("The model returned an empty response.");
+    return SentencesSchema.parse(JSON.parse(text));
+  });
+
+  // Keep only sentences whose target really is in the sentence, so a gap can
+  // always be made.
+  const ids = new Set(words.map((w) => w.id));
+  const out = new Map<string, WrittenSentence[]>();
+  for (const word of parsed.words) {
+    if (!ids.has(word.id)) continue;
+    const good = word.sentences
+      .map((s) => ({ dutch: s.dutch.trim(), english: s.english.trim(), target: s.target.trim().replace(/^(de|het)\s+/i, "") }))
+      .filter((s) => s.dutch && s.target && s.dutch.toLowerCase().includes(s.target.toLowerCase()))
+      .map((s) => {
+        // Use the sentence's own spelling of the target (capitals at the start).
+        const at = s.dutch.toLowerCase().indexOf(s.target.toLowerCase());
+        return { ...s, target: s.dutch.slice(at, at + s.target.length) };
+      });
+    if (good.length) out.set(word.id, good);
+  }
+  return out;
+}
+
 // Tries the main model a few times with backoff when Gemini is busy, then the
 // fallback model. A malformed answer (rare with structured output) is retried once.
 // Every call is cut off at the deadline, and no new attempt starts without

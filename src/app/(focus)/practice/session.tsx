@@ -8,7 +8,7 @@ import { PlayButton } from "@/components/play-button";
 import { fromFsrsCard, Rating, scheduler, toFsrsCard, type CardFields, type Grade } from "@/lib/fsrs";
 import { isNewWord, requeuePosition } from "@/lib/lesson";
 import { articleRule, PLURAL_RULE } from "@/lib/articles";
-import { checkTypedAnswer, type CheckResult } from "@/lib/answer-check";
+import { checkClozeAnswer, checkTypedAnswer, type CheckResult } from "@/lib/answer-check";
 import { ANSWERED, gradeAnswer, pickExercise, type Exercise } from "@/lib/exercises";
 import { useSpeech } from "@/lib/speech/use-speech";
 import type { Article, Auxiliary, CardKind, WordType } from "@/lib/database.types";
@@ -32,6 +32,8 @@ export type SessionItem = {
   example: { dutch: string; english: string | null; ai: boolean } | null;
   /** English → Dutch cards: four options for "pick the Dutch", if there are enough words. */
   choices: { options: string[]; answer: string } | null;
+  /** A sentence with the word's form marked, for gap-fill. */
+  cloze: { dutch: string; english: string | null; target: string } | null;
 };
 
 type GradeInput = {
@@ -102,13 +104,14 @@ export function Session({
     ? pickExercise(current.card, {
         hasExample: Boolean(current.example),
         hasChoices: Boolean(current.choices),
+        hasCloze: Boolean(current.cloze),
         canSpeak: speechStatus !== "unavailable",
       })
     : "flashcard";
   const isAnswered = ANSWERED.has(exercise);
   const isArticleCard = exercise === "article";
   const isChoiceCard = exercise === "choose";
-  const isTypingCard = exercise === "type" || exercise === "dictation";
+  const isTypingCard = exercise === "type" || exercise === "dictation" || exercise === "cloze";
 
   let result: Result | null = null;
   if (isArticleCard && choice) result = { correct: choice === current.entry.article, note: null, answer: choice };
@@ -153,6 +156,10 @@ export function Session({
     setPhase("saving");
     saveChain.current.then(() => setPhase("summary"));
   }, []);
+
+  // Words in this lesson without a gap-fill sentence get them written in the
+  // background, ready for next time.
+  useEffect(() => prepareSentences(items), [items]);
 
   // --- Answering --------------------------------------------------------------
 
@@ -233,7 +240,11 @@ export function Session({
 
   function checkTyped(giveUp = false) {
     if (!current || checked || settling) return;
-    setChecked(giveUp ? { ...checkTypedAnswer("", current.entry), note: null } : checkTypedAnswer(typed, current.entry));
+    const check = (text: string) =>
+      exercise === "cloze" && current.cloze
+        ? checkClozeAnswer(text, current.cloze.target, current.entry)
+        : checkTypedAnswer(text, current.entry);
+    setChecked(giveUp ? { ...check(""), note: null } : check(typed));
     markAnswered();
   }
 
@@ -339,6 +350,7 @@ export function Session({
 
   function startLesson(next: SessionItem[]) {
     next.forEach((i) => seenCardIds.current.add(i.card.id));
+    prepareSentences(next);
     setQueue(next);
     setLessonSize(next.length);
     setLessonNumber((n) => n + 1);
@@ -507,6 +519,20 @@ export function Session({
   );
 }
 
+// Words already asked for on this page, so the same word isn't written twice.
+const sentencesRequested = new Set<string>();
+
+function prepareSentences(items: SessionItem[]) {
+  const entryIds = [...new Set(items.filter((i) => !i.cloze && !sentencesRequested.has(i.entry.id)).map((i) => i.entry.id))];
+  if (!entryIds.length) return;
+  entryIds.forEach((id) => sentencesRequested.add(id));
+  fetch("/api/examples", {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ entryIds }),
+  }).catch(() => {}); // best effort; Settings can fill in the rest
+}
+
 function CardFace({
   item,
   exercise,
@@ -534,13 +560,14 @@ function CardFace({
 }) {
   const { entry, example } = item;
   const spoken = entry.article ? `${entry.article} ${entry.dutch}` : entry.dutch;
-  if (exercise === "type" || exercise === "dictation") {
+  if (exercise === "type" || exercise === "dictation" || exercise === "cloze") {
     return (
       <TypingCardFace
         entry={entry}
         example={example}
         typing={typing}
-        dictation={exercise === "dictation"}
+        mode={exercise === "cloze" && item.cloze ? "cloze" : exercise === "dictation" ? "dictation" : "type"}
+        cloze={item.cloze}
         dragX={dragX}
         dragging={dragging}
         swipeHandlers={swipeHandlers}
@@ -569,7 +596,9 @@ function CardFace({
   const showDutch = !revealed;
   const flipLabel = showDutch ? "Show meaning" : "Show Dutch word";
   const listening = exercise === "listen";
-  const inContext = exercise === "context" && example;
+  // Prefer a sentence that marks the word's form, so it can be highlighted.
+  const contextSentence = item.cloze ?? (example ? { ...example, target: entry.dutch } : null);
+  const inContext = exercise === "context" && contextSentence;
   // How far the swipe is towards an answer, 0..1, to fade in its label.
   const lean = Math.min(1, Math.abs(dragX) / SWIPE_THRESHOLD);
 
@@ -632,10 +661,10 @@ function CardFace({
                 {inContext && (
                   <div className="mt-5 flex items-start gap-1">
                     <p className="min-w-0 font-dutch text-xl leading-snug break-words">
-                      <Highlighted sentence={example.dutch} word={entry.dutch} />
+                      <Highlighted sentence={contextSentence.dutch} word={contextSentence.target} />
                     </p>
                     <span className="pointer-events-auto shrink-0">
-                      <PlayButton text={example.dutch} size="sm" />
+                      <PlayButton text={contextSentence.dutch} size="sm" />
                     </span>
                   </div>
                 )}
@@ -691,13 +720,15 @@ type TypingProps = {
 
 // English → Dutch: type the word (with de/het for nouns), then see the answer.
 // Dictation: hear the Dutch and write it down (spelling), then see the meaning.
+// Gap-fill: a sentence with the word missing; type it in the form it needs.
 // The box sits on the card rather than at the bottom so the phone keyboard
 // doesn't cover it.
 function TypingCardFace({
   entry,
   example,
   typing,
-  dictation,
+  mode,
+  cloze,
   dragX,
   dragging,
   swipeHandlers,
@@ -705,13 +736,16 @@ function TypingCardFace({
   entry: SessionItem["entry"];
   example: SessionItem["example"];
   typing: TypingProps;
-  dictation: boolean;
+  mode: "type" | "dictation" | "cloze";
+  cloze: SessionItem["cloze"];
   dragX: number;
   dragging: boolean;
   swipeHandlers: React.HTMLAttributes<HTMLElement>;
 }) {
   const { checked } = typing;
-  const isNoun = entry.word_type === "noun" && entry.article;
+  const dictation = mode === "dictation";
+  const gap = mode === "cloze" && cloze ? splitAtTarget(cloze.dutch, cloze.target) : null;
+  const isNoun = entry.word_type === "noun" && entry.article && !gap;
   const spoken = entry.article ? `${entry.article} ${entry.dutch}` : entry.dutch;
   return (
     <section aria-label="Type the Dutch" className="flex flex-1 overflow-x-clip px-5 py-4">
@@ -727,9 +761,30 @@ function TypingCardFace({
           opacity: dragX ? Math.max(0.3, 1 - Math.abs(dragX) / 500) : undefined,
         }}
       >
-        <p className="text-xs tracking-wide text-muted">{dictation ? "Listen and write" : "English → Dutch"}</p>
+        <p className="text-xs tracking-wide text-muted">{gap ? "Fill the gap" : dictation ? "Listen and write" : "English → Dutch"}</p>
         <div className="flex flex-1 flex-col justify-center gap-5 py-6">
-          {dictation ? (
+          {gap && cloze ? (
+            <div>
+              <div className="flex items-start gap-1">
+                <h1 className="min-w-0 font-dutch text-2xl leading-snug break-words">
+                  {gap.before}
+                  {checked ? (
+                    <strong className={`font-semibold ${checked.correct ? "text-accent" : "text-warn"}`}>{gap.target}</strong>
+                  ) : (
+                    <span className="inline-block min-w-16 border-b-2 border-line-strong" aria-label="gap">
+                      &nbsp;
+                    </span>
+                  )}
+                  {gap.after}
+                </h1>
+                {checked && <PlayButton text={cloze.dutch} size="sm" autoPlay />}
+              </div>
+              {cloze.english && <p className="mt-2 text-sm text-muted">{cloze.english}</p>}
+              <p className="mt-1 text-sm text-muted">
+                The missing word: <span className="text-ink">{entry.english}</span>
+              </p>
+            </div>
+          ) : dictation ? (
             <div className="flex items-center gap-4">
               <PlayButton text={spoken} size="lg" autoPlay />
               <div>
@@ -763,8 +818,8 @@ function TypingCardFace({
               spellCheck={false}
               enterKeyHint={checked ? "next" : "done"}
               lang="nl"
-              aria-label="Your answer in Dutch"
-              placeholder={isNoun ? "de … / het …" : "In Dutch"}
+              aria-label={gap ? "The missing word" : "Your answer in Dutch"}
+              placeholder={gap ? "The missing word" : isNoun ? "de … / het …" : "In Dutch"}
               className={`field font-dutch text-xl ${checked ? (checked.correct ? "border-accent" : "border-warn") : ""}`}
             />
             {!checked && (
@@ -884,6 +939,12 @@ function ChoiceCardFace({
       </div>
     </section>
   );
+}
+
+function splitAtTarget(sentence: string, target: string) {
+  const at = sentence.toLowerCase().indexOf(target.toLowerCase());
+  if (at < 0) return null;
+  return { before: sentence.slice(0, at), target: sentence.slice(at, at + target.length), after: sentence.slice(at + target.length) };
 }
 
 // The sentence with the word in bold, when it appears as written (an

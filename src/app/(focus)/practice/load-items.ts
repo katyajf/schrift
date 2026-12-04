@@ -30,7 +30,7 @@ export async function toSessionItems(supabase: SupabaseClient<Database>, cards: 
       .in("id", entryIds),
     supabase
       .from("example_sentences")
-      .select("entry_id, dutch, english, source, position")
+      .select("entry_id, dutch, english, source, position, target")
       .in("entry_id", entryIds)
       .order("position"),
     // Other words to use as wrong options in "pick the Dutch".
@@ -40,10 +40,16 @@ export async function toSessionItems(supabase: SupabaseClient<Database>, cards: 
   ]);
 
   const entryById = new Map((entries ?? []).map((e) => [e.id, e]));
+  // The first sentence is shown with the word; any sentence that marks the
+  // word's form can be a gap-fill, picked at random so it varies.
   const exampleByEntry = new Map<string, { dutch: string; english: string | null; ai: boolean }>();
+  const clozesByEntry = new Map<string, { dutch: string; english: string | null; target: string }[]>();
   for (const ex of examples ?? []) {
     if (!exampleByEntry.has(ex.entry_id)) {
       exampleByEntry.set(ex.entry_id, { dutch: ex.dutch, english: ex.english, ai: ex.source === "ai" });
+    }
+    if (ex.target) {
+      clozesByEntry.set(ex.entry_id, [...(clozesByEntry.get(ex.entry_id) ?? []), { dutch: ex.dutch, english: ex.english, target: ex.target }]);
     }
   }
 
@@ -69,6 +75,7 @@ export async function toSessionItems(supabase: SupabaseClient<Database>, cards: 
         entry,
         example: exampleByEntry.get(card.entry_id) ?? null,
         choices: card.kind === "produce" ? buildChoices(entry, pool ?? []) : null,
+        cloze: shuffle(clozesByEntry.get(card.entry_id) ?? [])[0] ?? null,
       },
     ];
   });

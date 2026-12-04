@@ -7,18 +7,21 @@ import type { CardKind } from "@/lib/database.types";
 //                Dutch → English (recognise)      English → Dutch (produce)
 //   first time   flip card                        pick the Dutch from 4
 //   weak  (<3d)  flip card                        type the Dutch
-//   medium       Dutch word in a sentence         type it, sometimes dictation
-//   strong (21d) the sentence, or listen only     type it, sometimes dictation
+//   medium       Dutch word in a sentence         type it; sometimes gap-fill or dictation
+//   strong (21d) the sentence, or listen only     mostly gap-fill; else type or dictation
+//
+// Gap-fill: a sentence with the word blanked out, to be typed in the form the
+// sentence needs ("Gisteren ___ ik naar huis" -> liep).
 //
 // A card you got wrong is relearning, which drops it back to the easiest step
 // for its direction (flip card / pick from 4) until it's in review again.
 // In a lesson, a right pick from 4 comes back a few cards later to be typed.
 // de/het cards are always the de/het choice.
 
-export type Exercise = "flashcard" | "context" | "listen" | "article" | "choose" | "type" | "dictation";
+export type Exercise = "flashcard" | "context" | "listen" | "article" | "choose" | "type" | "dictation" | "cloze";
 
 /** Exercises answered by picking or typing, so the app can grade them. */
-export const ANSWERED: ReadonlySet<Exercise> = new Set(["article", "choose", "type", "dictation"]);
+export const ANSWERED: ReadonlySet<Exercise> = new Set(["article", "choose", "type", "dictation", "cloze"]);
 
 export const WEAK_DAYS = 3;
 export const STRONG_DAYS = 21;
@@ -27,7 +30,7 @@ type CardLike = { id: string; kind: CardKind; state: number; stability: number; 
 
 export function pickExercise(
   card: CardLike,
-  options: { hasExample: boolean; hasChoices: boolean; canSpeak: boolean },
+  options: { hasExample: boolean; hasChoices: boolean; hasCloze: boolean; canSpeak: boolean },
 ): Exercise {
   if (card.kind === "article") return "article";
 
@@ -48,7 +51,14 @@ export function pickExercise(
     card.state === State.New || card.state === State.Relearning || (card.state === State.Learning && card.stability < 1);
   if (shaky && options.hasChoices) return "choose";
   if (!inReview || card.stability < WEAK_DAYS) return "type";
-  return options.canSpeak && roll < 0.35 ? "dictation" : "type";
+
+  // Known: share the rolls out between gap-fill, dictation and typing,
+  // with more gap-fill once the word is strong.
+  const clozeShare = options.hasCloze ? (card.stability >= STRONG_DAYS ? 0.6 : 0.35) : 0;
+  const dictationShare = options.canSpeak ? (card.stability >= STRONG_DAYS ? 0.15 : 0.3) : 0;
+  if (roll < clozeShare) return "cloze";
+  if (roll < clozeShare + dictationShare) return "dictation";
+  return "type";
 }
 
 // How long a right answer may take before it counts as hard.
@@ -60,6 +70,7 @@ const SLOW_MS: Record<Exercise, number> = {
   choose: 10_000,
   type: 20_000,
   dictation: 25_000,
+  cloze: 25_000,
 };
 
 /**

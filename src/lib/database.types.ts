@@ -83,6 +83,8 @@ export type ExampleSentenceRow = {
   audio_path: string | null;
   position: number;
   created_at: string;
+  /** The word as it appears in the sentence, for gap-fill. */
+  target: string | null;
 };
 
 export type CardKind = "recognise" | "produce" | "article";

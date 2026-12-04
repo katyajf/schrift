@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useSyncExternalStore, useTransition } from "react";
-import { Volume2 } from "lucide-react";
+import { Loader2, Volume2 } from "lucide-react";
 import { setPreferredVoice, useSpeech } from "@/lib/speech/use-speech";
 import { saveNewCardLimit } from "./actions";
 
@@ -23,7 +23,7 @@ export function NewCardLimit({ initial }: { initial: number | null }) {
     <div className="flex items-center justify-between rounded-2xl border border-line bg-card p-4">
       <div>
         <p>New cards per day</p>
-        <p className="text-sm text-muted">Each word has two: Dutch → English, then English → Dutch the day after</p>
+        <p className="text-sm text-muted">Dutch → English first; English → Dutch follows once you know it</p>
         {message && <p className="text-sm text-danger">{message}</p>}
       </div>
       <div className="flex items-center gap-1" aria-busy={pending}>
@@ -129,6 +129,61 @@ export function ThemeSetting() {
           {t}
         </button>
       ))}
+    </div>
+  );
+}
+
+// Writes example sentences for every word without one, a batch at a time.
+export function SentenceFiller({ missing }: { missing: number | null }) {
+  const [left, setLeft] = useState(missing);
+  const [running, setRunning] = useState(false);
+  const [message, setMessage] = useState<string | null>(null);
+
+  async function run() {
+    setRunning(true);
+    setMessage(null);
+    let added = 0;
+    try {
+      for (;;) {
+        const response = await fetch("/api/examples", { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+        const result = await response.json();
+        if (!response.ok) throw new Error(result.error ?? "Couldn't write sentences.");
+        added += result.words;
+        setLeft(result.remaining);
+        // Stop when done, or when a batch got nowhere (so it can't loop forever).
+        if (result.remaining === 0 || result.words === 0) break;
+      }
+      setMessage(`Added sentences for ${added} ${added === 1 ? "word" : "words"}.`);
+    } catch (error) {
+      setMessage(`${error instanceof Error ? error.message : "Something went wrong."}${added ? ` (${added} done before that.)` : ""}`);
+    } finally {
+      setRunning(false);
+    }
+  }
+
+  return (
+    <div className="flex flex-col gap-3 rounded-2xl border border-line bg-card p-4">
+      <div>
+        <p>Example sentences</p>
+        <p className="text-sm text-muted">
+          {left === null
+            ? "Checking your words…"
+            : left === 0
+              ? "Every word has a sentence for reading in context and gap-fill."
+              : `${left} ${left === 1 ? "word has" : "words have"} no sentence to practise with yet. New ones are added as they come up in lessons.`}
+        </p>
+        {message && (
+          <p className="mt-1 text-sm" role="status">
+            {message}
+          </p>
+        )}
+      </div>
+      {left !== null && left > 0 && (
+        <button type="button" className="btn-secondary gap-2" onClick={run} disabled={running}>
+          {running && <Loader2 className="size-4 animate-spin" aria-hidden />}
+          {running ? `Writing sentences… ${left} to go` : "Write them now with Gemini"}
+        </button>
+      )}
     </div>
   );
 }
