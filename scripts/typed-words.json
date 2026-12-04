@@ -1,0 +1,16 @@
+{
+  "set": {
+    "title": "Typed-in words",
+    "lesson_date": "2026-12-04"
+  },
+  "entries": [
+    { "dutch": "meestal", "english": "usually", "article": null, "word_type": "adverb", "notes": "Adverb: Hoe ga je meestal naar je werk?" },
+    { "dutch": "huisdier", "english": "pet", "article": "het", "word_type": "noun", "notes": "huis (house) + dier (animal)" },
+    { "dutch": "opstaan", "english": "to get up", "article": null, "word_type": "verb", "notes": "Separable: ik sta op" },
+    { "dutch": "jarig (zijn)", "english": "to have your birthday", "article": null, "word_type": "adjective", "notes": "Wanneer ben je jarig?" },
+    { "dutch": "lievelings-", "english": "favourite", "article": null, "word_type": "other", "notes": "Prefix: lievelingskleur, lievelingseten" },
+    { "dutch": "kleur", "english": "colour", "article": "de", "word_type": "noun", "notes": null },
+    { "dutch": "wonen", "english": "to live (somewhere)", "article": null, "word_type": "verb", "notes": "Waar woon jij nu?" },
+    { "dutch": "naar bed gaan", "english": "to go to bed", "article": null, "word_type": "phrase", "notes": "Ik ga om elf uur naar bed." }
+  ]
+}
