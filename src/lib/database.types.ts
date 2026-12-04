@@ -224,6 +224,7 @@ export type Database = {
       lesson_cards: { Args: { p_size?: number; p_page_id?: string }; Returns: CardRow[] };
       random_new_cards: { Args: { p_exclude: string[]; p_limit?: number; p_page_id?: string }; Returns: CardRow[] };
       eligible_new_cards: { Args: Record<string, never>; Returns: CardRow[] };
+      unlocked_produce_cards: { Args: Record<string, never>; Returns: CardRow[] };
     };
     Enums: { [_ in never]: never };
     CompositeTypes: { [_ in never]: never };

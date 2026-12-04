@@ -6,7 +6,7 @@ import { Check, Loader2, Plus, RotateCcw, Shuffle, X } from "lucide-react";
 import { AiBadge, DutchTerm } from "@/components/dutch-term";
 import { PlayButton } from "@/components/play-button";
 import { fromFsrsCard, Rating, scheduler, toFsrsCard, type CardFields, type Grade } from "@/lib/fsrs";
-import { requeuePosition } from "@/lib/lesson";
+import { isNewWord, requeuePosition } from "@/lib/lesson";
 import { articleRule, PLURAL_RULE } from "@/lib/articles";
 import { checkTypedAnswer, type CheckResult } from "@/lib/answer-check";
 import type { Article, Auxiliary, CardKind, WordType } from "@/lib/database.types";
@@ -141,7 +141,7 @@ export function Session({
       setTally((t) => ({
         gotIt: t.gotIt + (gotIt ? 1 : 0),
         missedWords: gotIt ? t.missedWords : new Set(t.missedWords).add(current.entry.id),
-        newWords: current.card.state === 0 ? new Set(t.newWords).add(current.entry.id) : t.newWords,
+        newWords: isNewWord(current.card) ? new Set(t.newWords).add(current.entry.id) : t.newWords,
       }));
 
       const rest = queue.slice(1);

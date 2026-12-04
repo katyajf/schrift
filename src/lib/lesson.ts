@@ -1,7 +1,7 @@
 // Ordering inside a lesson. Pure functions with an injectable random source,
 // so they can be tested and so the server can arrange a lesson per request.
 
-type Arrangeable = { card: { state: number }; entry: { id: string } };
+type Arrangeable = { card: { state: number; kind?: string }; entry: { id: string } };
 
 export function shuffle<T>(list: T[], random = Math.random): T[] {
   const out = [...list];
@@ -12,7 +12,10 @@ export function shuffle<T>(list: T[], random = Math.random): T[] {
   return out;
 }
 
-const isNew = (item: Arrangeable) => item.card.state === 0;
+// A brand-new word. An English → Dutch card that hasn't been studied yet
+// isn't one: you already know the word the other way round.
+export const isNewWord = (card: { state: number; kind?: string }) => card.state === 0 && card.kind !== "produce";
+const isNew = (item: Arrangeable) => isNewWord(item.card);
 
 /**
  * Shuffle a lesson, then nudge the order so it reads well:
